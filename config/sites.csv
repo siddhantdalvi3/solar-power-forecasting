@@ -1,0 +1,4 @@
+site_id,lat,lon,capacity_kw
+berlin_de,52.52,13.405,50
+madrid_es,40.4168,-3.7038,65
+phoenix_us,33.4484,-112.074,80
