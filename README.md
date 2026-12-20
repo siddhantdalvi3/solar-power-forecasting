@@ -6,6 +6,14 @@ This project predicts hourly solar output for multiple sites using:
 - scikit-learn for feature-based regression
 - Open-Meteo API for weather inputs
 
+## Data and limitations
+
+Weather inputs are real: hourly history from the Open-Meteo archive for each site in `config/sites.csv`.
+
+The power labels are not measured at those sites. They come from Germany's national solar output in [Open Power System Data](https://data.open-power-system-data.org/time_series/) (2015 to September 2020), scaled to each site's capacity. For later dates the pipeline reuses the value from the same month, day and hour in earlier years, so labels and weather do not come from the same day. The same German profile is also used for the Madrid and Phoenix sites.
+
+So the metrics this pipeline writes show that training, evaluation and backtesting work end to end. They are not a measure of real forecast accuracy. For that, pass measured output for your own sites with `--labels-csv`.
+
 ## Tech stack
 
 - Python 3.11+
