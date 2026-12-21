@@ -1,24 +1,50 @@
 # Solar Power Forecasting
 
-This project predicts hourly solar output for multiple sites using:
+Predict hourly solar output for Germany's four electricity grid zones from the weather, and compare a random forest, Prophet and a Prophet + random forest hybrid against two simple baselines.
 
-- Prophet for baseline time-series forecasting
-- scikit-learn for feature-based regression
-- Open-Meteo API for weather inputs
+![Hourly solar output in the TenneT zone, actual vs predicted from weather](docs/holdout_weeks.png)
 
-## Data and limitations
+## Data
 
-Weather inputs are real: hourly history from the Open-Meteo archive for each site in `config/sites.csv`.
+- **Solar output:** measured hourly output for each grid zone (50Hertz, Amprion, TenneT, TransnetBW) from [Open Power System Data](https://data.open-power-system-data.org/time_series/), January 2016 to September 2020. `scripts/prepare_opsd_zones.py` builds the labels.
+- **Weather:** hourly temperature, humidity, cloud cover and radiation from the [Open-Meteo archive](https://open-meteo.com/en/docs/historical-weather-api), averaged over three cities in each zone (`config/sites.csv`).
 
-The power labels are not measured at those sites. They come from Germany's national solar output in [Open Power System Data](https://data.open-power-system-data.org/time_series/) (2015 to September 2020), scaled to each site's capacity. For later dates the pipeline reuses the value from the same month, day and hour in earlier years, so labels and weather do not come from the same day. The same German profile is also used for the Madrid and Phoenix sites.
+Two adjustments make the labels and weather comparable:
 
-So the metrics this pipeline writes show that training, evaluation and backtesting work end to end. They are not a measure of real forecast accuracy. For that, pass measured output for your own sites with `--labels-csv`.
+- **Capacity growth.** Panels were added at very different rates: 50Hertz's peak output grew by about half from 2015 to 2020, TransnetBW's by about a tenth. Each zone's capacity is estimated from the 90th percentile of its daily peaks over the previous 365 days, and every hour is scaled to the latest estimate, so all values are at roughly 2020 capacity. 2015 is only used to start that estimate.
+- **Hour alignment.** Open-Meteo labels radiation by the end of each hour and OPSD labels output by its start, so radiation is moved back one hour. After that, output and radiation correlate at 0.98 in every zone.
+
+## Results
+
+Models are trained on everything before October 2019 and tested on the next 12 months (October 2019 to September 2020). A second backtest trains on data before October 2018 and tests on the following year.
+
+| Model | RMSE (MW) | MAE (MW) | RMSE, backtest year (MW) |
+| --- | ---: | ---: | ---: |
+| **Random forest on weather** | **354** | **161** | **382** |
+| Persistence (same hour yesterday) | 790 | 350 | 824 |
+| Climatology (average for zone, month and hour) | 824 | 395 | 857 |
+| Prophet + random forest hybrid | 715 | 440 | 858 |
+| Prophet | 1,055 | 644 | 1,098 |
+
+Per zone, the random forest's RMSE is 3.7–3.9% of the zone's peak output, against 7.7–10.6% for persistence:
+
+| Zone | Peak (MW) | Random forest RMSE | Persistence RMSE |
+| --- | ---: | ---: | ---: |
+| 50Hertz | 9,577 | **377** | 917 |
+| Amprion | 7,949 | **307** | 642 |
+| TenneT | 12,867 | **480** | 997 |
+| TransnetBW | 4,678 | **185** | 497 |
+
+- **The random forest more than halves the baselines' error.** It sees the radiation and cloud cover for each hour, so it follows cloudy days that persistence and climatology miss.
+- **Prophet does poorly here.** It only models time (daily, weekly and yearly cycles) and can't see the weather, so every day gets the same smooth curve. The hybrid adds a random forest on Prophet's errors, which helps, but it still loses to the random forest on its own.
+- **The weather is observed, not forecast.** The test uses the weather that actually happened, as if the weather forecast were perfect. Real day-ahead forecasts would be less accurate.
+- **Three cities per zone are a rough summary.** The zones are large (TenneT runs from the North Sea to the Alps), and more weather points would likely help.
 
 ## Tech stack
 
 - Python 3.11+
 - uv for dependency management
-- Prophet, scikit-learn, pandas, numpy
+- scikit-learn, Prophet, pandas, numpy
 
 ## Quick start
 
@@ -26,49 +52,40 @@ So the metrics this pipeline writes show that training, evaluation and backtesti
 
    uv sync --extra dev
 
-2. Build training data from Open-Meteo history and OPSD benchmark labels
+2. Build the zone labels (downloads about 130 MB from OPSD)
 
-   uv run solar-forecast fetch-data --history-days 60 --benchmark-source opsd --benchmark-country DE
+   uv run python scripts/prepare_opsd_zones.py
 
-3. Train a model
+3. Fetch the matching weather and build the training data
 
-   uv run solar-forecast train --model hybrid --horizon-hours 24
+   uv run solar-forecast fetch-data --start-date 2016-01-01 --end-date 2020-09-30 --labels-file data/raw/opsd_zone_labels.csv --benchmark-source none --drop-unlabelled
 
-4. Forecast next 24 hours
+4. Train a model, holding out the last 12 months (models: `sklearn`, `prophet`, `hybrid`, `climatology`, `persistence`)
 
-   uv run solar-forecast forecast --model hybrid --horizon-hours 24
+   uv run solar-forecast train --model sklearn --horizon-hours 8760
 
-5. Evaluate model on holdout
+5. Evaluate it on those 12 months, with one more backtest year
 
-   uv run solar-forecast evaluate --model hybrid --horizon-hours 24
+   uv run solar-forecast evaluate --model sklearn --horizon-hours 8760 --backtest-splits 2 --backtest-step-hours 8760
 
-6. Auto-select best model from latest holdout metrics for forecasting
-
-   uv run solar-forecast forecast --model auto --horizon-hours 24
-
-7. Evaluate auto-selected best model with rolling-origin backtesting
-
-   uv run solar-forecast evaluate --model auto --horizon-hours 24 --backtest-splits 3
-
-8. Build consolidated experiment summary across models
+6. Compare all evaluated models
 
    uv run solar-forecast summarize --sort-by holdout_rmse
 
+7. Draw the chart above
+
+   uv run python scripts/plot_holdout_weeks.py --model sklearn --site tennet
+
+8. Forecast the next 24 hours from the current weather forecast
+
+   uv run solar-forecast forecast --model auto --horizon-hours 24
+
 ## Input files
 
-- config/sites.csv defines site_id, lat, lon, capacity_kw
-- Optional labels CSV can be passed to fetch-data with columns:
-  site_id, timestamp_utc, target_power_kw
+- `config/sites.csv` lists site_id, place, lat, lon and capacity_kw. A site can have several rows, one per weather point, and its weather is the average over them. capacity_kw is only used for the fallback labels below.
+- `--labels-file` takes a CSV with site_id, timestamp_utc and target_power_kw.
 
-By default, fetch-data uses the Open Power System Data public benchmark time series as real historical label profiles and scales by each site's configured capacity.
-
-If the benchmark cannot be retrieved or a timestamp is missing, the pipeline falls back to deterministic weather-based bootstrapped labels for those rows.
-
-The training dataset includes a label provenance column named label_source with values:
-
-- user_labels
-- benchmark_opsd
-- bootstrap
+Without a labels file, `fetch-data` scales Germany's national solar output from OPSD to each site's capacity (`--benchmark-source opsd`), which only works for 2015 to September 2020. Hours without a label get weather-based stand-in values unless `--drop-unlabelled` is set. The column `label_source` records which applies to each row: `user_labels`, `benchmark_opsd` or `bootstrap`.
 
 ## Outputs
 
@@ -95,5 +112,5 @@ The training dataset includes a label provenance column named label_source with 
 - Every CLI command appends structured run details to data/processed/run_metadata.jsonl.
 - Each stage writes a deterministic report JSON under data/processed for auditability.
 - Evaluate writes a model card markdown summary with holdout and backtest metrics.
-- Use --model auto to select the best model by lowest RMSE from latest metrics files.
+- Use --model auto to pick the model with the lowest RMSE in the latest metrics files.
 - Use summarize to build one comparison table across all models.

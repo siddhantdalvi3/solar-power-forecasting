@@ -1,4 +1,13 @@
-site_id,lat,lon,capacity_kw
-berlin_de,52.52,13.405,50
-madrid_es,40.4168,-3.7038,65
-phoenix_us,33.4484,-112.074,80
+site_id,place,lat,lon,capacity_kw
+50hertz,Leipzig,51.34,12.37,9557000
+50hertz,Magdeburg,52.13,11.63,9557000
+50hertz,Cottbus,51.76,14.33,9557000
+amprion,Dortmund,51.51,7.47,7723000
+amprion,Koblenz,50.36,7.59,7723000
+amprion,Saarbruecken,49.24,6.99,7723000
+tennet,Regensburg,49.01,12.1,12813000
+tennet,Nuremberg,49.45,11.08,12813000
+tennet,Hanover,52.37,9.73,12813000
+transnetbw,Stuttgart,48.78,9.18,4468000
+transnetbw,Freiburg,47.99,7.84,4468000
+transnetbw,Ulm,48.4,9.99,4468000
