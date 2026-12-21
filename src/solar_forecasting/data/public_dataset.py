@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
@@ -33,6 +34,27 @@ def load_labels(labels_file: Path) -> pd.DataFrame:
         raise ValueError(f"Missing columns in labels file: {sorted(missing)}")
     labels["timestamp_utc"] = pd.to_datetime(labels["timestamp_utc"], utc=True)
     return labels
+
+
+def site_weather(sites: pd.DataFrame,
+                 fetch: Callable[[float, float], pd.DataFrame]) -> pd.DataFrame:
+    """Fetch weather for every row in sites and average it per site_id and hour.
+
+    A site can list several points (for example a few cities across a grid zone),
+    and the zone's weather is the mean over those points.
+    """
+    frames: list[pd.DataFrame] = []
+    for site_id, points in sites.groupby("site_id", sort=False):
+        point_weather = [
+            fetch(cast(float, point.lat), cast(float, point.lon))
+            for point in points.itertuples(index=False)
+        ]
+        weather = (pd.concat(point_weather, ignore_index=True)
+                   .groupby("timestamp_utc", as_index=False).mean(numeric_only=True))
+        weather["site_id"] = str(site_id)
+        weather["capacity_kw"] = float(points["capacity_kw"].iloc[0])
+        frames.append(weather)
+    return pd.concat(frames, ignore_index=True)
 
 
 def _bootstrap_labels(weather: pd.DataFrame) -> pd.Series:
@@ -120,48 +142,10 @@ def _build_opsd_site_labels(
                                 (national["timestamp_utc"] <= end_ts)].copy()
 
     if requested_window.empty:
-        # OPSD historical coverage may not include the requested calendar year.
-        # Build a seasonal profile from real historical measurements and map it to
-        # the requested timestamps by month/day/hour.
-        target_index = pd.date_range(start=start_ts,
-                                     end=end_ts,
-                                     freq="h",
-                                     tz="UTC")
-        target = pd.DataFrame({"timestamp_utc": target_index})
-        target["month"] = target["timestamp_utc"].dt.month
-        target["day"] = target["timestamp_utc"].dt.day
-        target["hour"] = target["timestamp_utc"].dt.hour
-
-        reference = national.copy()
-        reference["month"] = reference["timestamp_utc"].dt.month
-        reference["day"] = reference["timestamp_utc"].dt.day
-        reference["hour"] = reference["timestamp_utc"].dt.hour
-
-        by_month_day_hour = (reference.groupby(
-            ["month", "day", "hour"], as_index=False)["solar_mw"].median())
-        by_month_hour = reference.groupby(["month", "hour"],
-                                          as_index=False)["solar_mw"].median()
-        by_hour = reference.groupby(["hour"],
-                                    as_index=False)["solar_mw"].median()
-
-        by_month_hour["solar_mw_month_hour"] = by_month_hour["solar_mw"]
-        by_month_hour = by_month_hour.drop(columns=["solar_mw"])
-        by_hour["solar_mw_hour"] = by_hour["solar_mw"]
-        by_hour = by_hour.drop(columns=["solar_mw"])
-
-        mapped = target.merge(by_month_day_hour,
-                              on=["month", "day", "hour"],
-                              how="left")
-        mapped = mapped.merge(by_month_hour, on=["month", "hour"], how="left")
-        mapped = mapped.merge(by_hour, on=["hour"], how="left")
-
-        mapped["solar_mw"] = mapped["solar_mw"].fillna(
-            mapped["solar_mw_month_hour"])
-        mapped["solar_mw"] = mapped["solar_mw"].fillna(mapped["solar_mw_hour"])
-
-        national = mapped[["timestamp_utc", "solar_mw"]].copy()
-    else:
-        national = requested_window
+        raise ValueError(
+            "OPSD has no solar data for the requested window "
+            f"({start_date} to {end_date}); it covers 2015 to September 2020.")
+    national = requested_window
 
     if national["solar_mw"].isna().all():
         raise ValueError(
@@ -179,7 +163,7 @@ def _build_opsd_site_labels(
         lower=0, upper=1)
 
     rows: list[pd.DataFrame] = []
-    for site in sites.itertuples(index=False):
+    for site in sites.drop_duplicates("site_id").itertuples(index=False):
         site_capacity_kw = cast(float, site.capacity_kw)
         site_frame = national[["timestamp_utc", "capacity_factor"]].copy()
         site_frame["site_id"] = str(site.site_id)
@@ -262,25 +246,13 @@ def build_training_frame(
     benchmark_source: str = "opsd",
     benchmark_country: str = "DE",
     raw_dir: Path | None = None,
+    drop_unlabelled: bool = False,
 ) -> pd.DataFrame:
-    rows: list[pd.DataFrame] = []
-
-    for site in sites.itertuples(index=False):
-        site_lat = cast(float, site.lat)
-        site_lon = cast(float, site.lon)
-        site_capacity_kw = cast(float, site.capacity_kw)
-
-        weather = client.fetch_hourly_history(
-            lat=site_lat,
-            lon=site_lon,
-            start_date=start_date,
-            end_date=end_date,
-        )
-        weather["site_id"] = str(site.site_id)
-        weather["capacity_kw"] = site_capacity_kw
-        rows.append(weather)
-
-    frame = pd.concat(rows, ignore_index=True)
+    frame = site_weather(
+        sites,
+        lambda lat, lon: client.fetch_hourly_history(
+            lat=lat, lon=lon, start_date=start_date, end_date=end_date),
+    )
 
     benchmark_labels: pd.DataFrame | None = None
     if benchmark_source.lower() == "opsd":
@@ -310,4 +282,8 @@ def build_training_frame(
         user_labels=user_labels,
         benchmark_labels=benchmark_labels,
     )
+    if drop_unlabelled:
+        # Keep only hours with a real label instead of weather-based stand-ins.
+        merged = merged[merged[LABEL_SOURCE_COLUMN] != LABEL_SOURCE_BOOTSTRAP]
+        merged = merged.reset_index(drop=True)
     return merged

@@ -6,25 +6,26 @@ import math
 import numbers
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pandas as pd
 
 from solar_forecasting.config import get_settings
 from solar_forecasting.data.open_meteo_client import OpenMeteoClient
-from solar_forecasting.data.public_dataset import build_training_frame, load_sites
+from solar_forecasting.data.public_dataset import build_training_frame, load_sites, site_weather
 from solar_forecasting.evaluation.metrics import (
     summarize_backtest_metrics,
     summarize_metrics,
     write_backtest_metrics,
     write_metrics,
 )
+from solar_forecasting.models.baselines import ClimatologyModel, PersistenceModel
 from solar_forecasting.models.hybrid_model import HybridModel
 from solar_forecasting.models.prophet_model import ProphetModel
 from solar_forecasting.models.sklearn_model import SklearnModel
 from solar_forecasting.pipeline import history_window, rolling_origin_splits, split_train_test
 
-AVAILABLE_MODELS = ("prophet", "sklearn", "hybrid")
+AVAILABLE_MODELS = ("prophet", "sklearn", "hybrid", "climatology", "persistence")
 
 
 def _artifact_path(model_name: str) -> Path:
@@ -250,6 +251,10 @@ def _build_model(model_name: str):
         return SklearnModel()
     if model_name == "hybrid":
         return HybridModel()
+    if model_name == "climatology":
+        return ClimatologyModel()
+    if model_name == "persistence":
+        return PersistenceModel()
     raise ValueError(f"Unsupported model type: {model_name}")
 
 
@@ -266,6 +271,10 @@ def _load_model(model_name: str):
         return SklearnModel.load(path)
     if model_name == "hybrid":
         return HybridModel.load(path)
+    if model_name == "climatology":
+        return ClimatologyModel.load(path)
+    if model_name == "persistence":
+        return PersistenceModel.load(path)
     raise ValueError(f"Unsupported model type: {model_name}")
 
 
@@ -273,8 +282,13 @@ def cmd_fetch_data(args: argparse.Namespace) -> None:
     settings = get_settings()
     settings.ensure_dirs()
 
-    start_date, end_date = history_window(args.history_days
-                                          or settings.history_days)
+    if args.start_date and args.end_date:
+        start_date, end_date = args.start_date, args.end_date
+    elif args.start_date or args.end_date:
+        raise ValueError("Pass both --start-date and --end-date, or neither.")
+    else:
+        start_date, end_date = history_window(args.history_days
+                                              or settings.history_days)
     sites = load_sites(settings.resolved_sites_file)
 
     labels_file = Path(args.labels_file) if args.labels_file else None
@@ -288,6 +302,7 @@ def cmd_fetch_data(args: argparse.Namespace) -> None:
         benchmark_source=args.benchmark_source,
         benchmark_country=args.benchmark_country,
         raw_dir=settings.raw_dir,
+        drop_unlabelled=args.drop_unlabelled,
     )
 
     out_path = settings.processed_dir / "training_data.parquet"
@@ -364,22 +379,12 @@ def cmd_forecast(args: argparse.Namespace) -> None:
     sites = load_sites(settings.resolved_sites_file)
     client = OpenMeteoClient()
 
-    rows: list[pd.DataFrame] = []
-    for site in sites.itertuples(index=False):
-        site_lat = cast(float, site.lat)
-        site_lon = cast(float, site.lon)
-        site_capacity_kw = cast(float, site.capacity_kw)
-
-        weather = client.fetch_hourly_forecast(
-            lat=site_lat,
-            lon=site_lon,
-            horizon_hours=args.horizon_hours or settings.default_horizon_hours,
-        )
-        weather["site_id"] = str(site.site_id)
-        weather["capacity_kw"] = site_capacity_kw
-        rows.append(weather)
-
-    future_frame = pd.concat(rows, ignore_index=True)
+    horizon_hours = args.horizon_hours or settings.default_horizon_hours
+    future_frame = site_weather(
+        sites,
+        lambda lat, lon: client.fetch_hourly_forecast(
+            lat=lat, lon=lon, horizon_hours=horizon_hours),
+    )
     resolved_model, auto_selected = _resolve_model_arg(args.model)
     model = _load_model(resolved_model)
     predictions = model.predict(future_frame)
@@ -507,6 +512,12 @@ def build_parser() -> argparse.ArgumentParser:
     fetch_parser = subparsers.add_parser(
         "fetch-data", help="Fetch weather and build training frame")
     fetch_parser.add_argument("--history-days", type=int, default=None)
+    fetch_parser.add_argument("--start-date", type=str, default=None,
+                              help="First day (YYYY-MM-DD); use with --end-date.")
+    fetch_parser.add_argument("--end-date", type=str, default=None,
+                              help="Last day (YYYY-MM-DD); use with --start-date.")
+    fetch_parser.add_argument("--drop-unlabelled", action="store_true",
+                              help="Drop hours without a real label.")
     fetch_parser.add_argument("--labels-file", type=str, default=None)
     fetch_parser.add_argument("--benchmark-source",
                               choices=["opsd", "none"],

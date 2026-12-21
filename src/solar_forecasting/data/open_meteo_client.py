@@ -7,6 +7,10 @@ from typing import Any
 import pandas as pd
 import requests
 
+# Open-Meteo reports radiation as the mean over the hour that ends at the timestamp.
+# Power data (OPSD) labels an hour by its start, so these are moved back one hour.
+RADIATION_VARS = ["shortwave_radiation", "direct_radiation", "diffuse_radiation"]
+
 HOURLY_VARS = [
     "temperature_2m",
     "relative_humidity_2m",
@@ -51,6 +55,9 @@ class OpenMeteoClient:
         frame = frame.rename(columns={"time": "timestamp_utc"})
         frame["timestamp_utc"] = pd.to_datetime(frame["timestamp_utc"],
                                                 utc=True)
+        for column in RADIATION_VARS:
+            if column in frame.columns:
+                frame[column] = frame[column].shift(-1)
         return frame
 
     def fetch_hourly_history(
@@ -75,7 +82,8 @@ class OpenMeteoClient:
 
     def fetch_hourly_forecast(self, lat: float, lon: float,
                               horizon_hours: int) -> pd.DataFrame:
-        forecast_days = max(1, ceil(horizon_hours / 24))
+        # One extra day, since the window starts at the current hour, not at midnight.
+        forecast_days = max(1, ceil(horizon_hours / 24)) + 1
         payload = self._request_json(
             "https://api.open-meteo.com/v1/forecast",
             {
